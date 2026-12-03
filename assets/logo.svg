@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="260" height="32" viewBox="0 0 260 32">
+  <rect x="1.5" y="3.5" width="25" height="25" rx="3" fill="#0b0d10" stroke="#38bdf8"
+        stroke-width="1.5"/>
+  <path d="M6 21 L11 15 L15 18 L22 10" fill="none" stroke="#38bdf8" stroke-width="2"
+        stroke-linecap="square" stroke-linejoin="miter"/>
+  <circle cx="22" cy="10" r="1.8" fill="#e5e7eb"/>
+  <text x="36" y="21" font-family="JetBrains Mono, Consolas, Menlo, monospace"
+        font-size="13.5" font-weight="700" fill="#e5e7eb" letter-spacing="1.6">GLOBAL MACRO<tspan
+        fill="#38bdf8" font-weight="500"> MONITOR</tspan></text>
+</svg>
