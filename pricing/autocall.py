@@ -16,11 +16,13 @@ Observation dates t_i = i/f, i = 1..n, C = N·c/f.
     not called    : coupon rule at t_1..t_n, plus R_T at T,
                     R_T = N if S_T ≥ B·S0 else N·S_T/S0
                     (American barrier: loss if min daily S_t < B·S0 and S_T < S0).
-Dynamics: S_{t_{i+1}} = S_{t_i}·exp[(r − q − ρσσ_FX − σ²/2)Δt + σ√Δt·Z_i], Z_i = Φ⁻¹(U_i),
-U ~ Sobol[0,1]^d with d = n dates (daily grid if American barrier).
-r = OIS rate of the product currency; ρσσ_FX = quanto adjustment (0 if the product is
-paid in the underlying currency).
-Price = (1/M) Σ_j Σ_i DF(0,t_i)·CF_{t_i}^{(j)},  DF(0,t) = e^{−(r + s_f) t},  s_f = funding spread.
+Dynamics (term structures of rates and dividends):
+    S_{t_{i+1}} = S_{t_i}·exp[∫_{t_i}^{t_{i+1}} (r(u) − q(u)) du − (ρσσ_FX + σ²/2)Δt + σ√Δt·Z_i]
+    ∫ r du = R(t_{i+1}) − R(t_i) from the OIS curve of the product currency (R(t) = z(t)·t),
+    ∫ q du = Q(t_{i+1}) − Q(t_i) from the dividend forward curve (piecewise-flat yields),
+    Z_i = Φ⁻¹(U_i), U ~ Sobol[0,1]^d with d = n dates (daily grid if American barrier).
+ρσσ_FX = quanto adjustment (0 if the product is paid in the underlying currency).
+Price = (1/M) Σ_j Σ_i DF(0,t_i)·CF_{t_i}^{(j)},  DF(0,t) = e^{−R(t) − s_f·t},  s_f = funding spread.
 """
 from __future__ import annotations
 
@@ -33,20 +35,22 @@ DAYS_PER_YEAR = 252
 
 
 def simulate_obs(terms: ProductTerms, market: MarketData, model: ModelSettings,
-                 n: int, dt: float, drift: float, vol: float):
+                 n: int, dt: float, vol: float):
     """(S_{t_i}/S0 at each observation date [M × n], daily knock-in flag [M] or None)."""
     s_ratio = market.spot / market.s0
     M, seed = int(model.n_paths), model.seed
     if terms.barrier_type != "American":
+        drift = market.log_drift(np.arange(n + 1) * dt)    # one term per observation period
         z = sobol_matrix(n, M, seed)                       # d = n observation dates
         log_s = np.cumsum(drift + vol * np.sqrt(dt) * z, axis=1)
         return s_ratio * np.exp(log_s), None
     k = max(1, round(DAYS_PER_YEAR * dt))                  # daily steps per period
     h = dt / k
+    drift = market.log_drift(np.arange(n * k + 1) * h)     # one term per daily step
     log_b = np.log(terms.capital_barrier / 100 / s_ratio)
     perf, ki = [], []
     for z in sobol_normals(n * k, M, seed):
-        x = np.cumsum((drift / k) + vol * np.sqrt(h) * z, axis=1)
+        x = np.cumsum(drift + vol * np.sqrt(h) * z, axis=1)
         perf.append(s_ratio * np.exp(x[:, k - 1::k]))
         ki.append(x.min(axis=1) < log_b)
     return np.concatenate(perf), np.concatenate(ki)
@@ -59,18 +63,15 @@ def valuate_autocall(terms: ProductTerms, market: MarketData, model: ModelSettin
     n = len(sched)
     dt = 1 / f
     t = np.array([row["t"] for row in sched])
-    r_disc = (market.rate + terms.discount_spread) / 100   # OIS + funding spread
-    mu = market.growth_rate / 100                          # r − q − ρσσ_FX (quanto)
     sigma = market.volatility / 100
     A = (terms.autocall_barrier if terms.autocall_barrier is not None else 100.0) / 100
     B = terms.capital_barrier / 100
     N = 1.0
     C = N * terms.coupon_pa / 100 / f
-    drift = (mu - 0.5 * sigma ** 2) * dt
 
-    perf, ki_path = simulate_obs(terms, market, model, n, dt, drift, sigma)
+    perf, ki_path = simulate_obs(terms, market, model, n, dt, sigma)
     M = perf.shape[0]
-    df = np.exp(-r_disc * t)
+    df = market.discount(t, terms.discount_spread)         # OIS curve + funding spread
 
     # ---- 1. first autocall date τ_j -----------------------------------------------
     callable_ = np.array([row["autocallable"] for row in sched])

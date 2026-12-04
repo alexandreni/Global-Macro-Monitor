@@ -2,6 +2,8 @@
 from pricing.athena import Athena
 from pricing.base import (FREQUENCIES, GREEKS, MarketData, ModelSettings, PricingResult,
                           ProductTerms, observation_schedule)
+from pricing.curves import (DividendCurve, bootstrap, dividend_curve_from_points,
+                            dividend_points_from_curve, flat_curve)
 from pricing.phoenix import Phoenix
 from pricing.rc_autocallable import AutocallableReverseConvertible
 from pricing.reverse_convertible import ReverseConvertible
@@ -40,4 +42,5 @@ DEFAULT_RATE = {"EUR": 2.0, "USD": 4.0, "JPY": 0.5}
 
 __all__ = ["PRODUCTS", "FIELDS", "UNDERLYINGS", "DEFAULT_RATE", "FREQUENCIES", "GREEKS",
            "MarketData", "ModelSettings", "PricingResult", "ProductTerms",
-           "observation_schedule"]
+           "observation_schedule", "DividendCurve", "bootstrap", "dividend_curve_from_points",
+           "dividend_points_from_curve", "flat_curve"]

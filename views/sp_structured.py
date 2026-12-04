@@ -1,5 +1,6 @@
 """Smart Pricing · Structured Products (Reverse Convertible, RC Autocallable, Athena,
 Phoenix). UI only: pricing models live in pricing/*.py."""
+import math
 from dataclasses import asdict
 from datetime import date
 
@@ -10,10 +11,89 @@ import streamlit as st
 
 from core.ui import BLUE, DIM, GREEN, RED, TEMPLATE, safe
 from pricing import (DEFAULT_RATE, FIELDS, FREQUENCIES, GREEKS, PRODUCTS, UNDERLYINGS,
-                     MarketData, ModelSettings, ProductTerms, observation_schedule)
-from views.sp_common import AMBER, CHART_H, esc, load_history, ois_rate, realised_vol
+                     DividendCurve, MarketData, ModelSettings, ProductTerms, bootstrap,
+                     dividend_curve_from_points, dividend_points_from_curve, flat_curve,
+                     observation_schedule)
+from pricing.curves import Curve, rate_integral
+from views.sp_common import (AMBER, CHART_H, default_div_yield, esc, load_history,
+                             market_quotes, realised_vol)
 
 TERMS_COLS = [1, 1, 1.15]
+DIV_MODES = ["Dividend points", "Forward yield (%)"]
+
+
+def _safe_bootstrap(quotes: dict[str, float], ccy: str) -> tuple[Curve, str | None]:
+    try:
+        return bootstrap(quotes), None
+    except ValueError as e:
+        return flat_curve(DEFAULT_RATE.get(ccy, 2.0)), f"{e}: flat {DEFAULT_RATE.get(ccy, 2.0)}% used."
+
+
+def rates_block(pccy: str, ccy: str, shift_bp: float) -> tuple[Curve, Curve, str]:
+    """Editable OIS quotes of the product currency → bootstrapped curve.
+    Returns (pricing curve incl. scenario shift, underlying-currency curve used to turn
+    dividend points into yields, source label)."""
+    quotes, src = market_quotes(pccy)
+    df = pd.DataFrame({"Tenor": list(quotes), "Rate (%)": list(quotes.values())})
+    ed = st.data_editor(df, key=f"sp_ois_{pccy}", hide_index=True, disabled=["Tenor"],
+                        width="stretch",
+                        column_config={"Rate (%)": st.column_config.NumberColumn(
+                            format="%.4f", step=0.0001)})
+    edited = {t: float(r) for t, r in zip(ed["Tenor"], ed["Rate (%)"]) if pd.notna(r)}
+    curve, err = _safe_bootstrap(edited, pccy)
+    if err:
+        st.error(err)
+    st.caption(f"{src}. ≤1Y money-market rates, >1Y par OIS swap rates; bootstrapped, "
+               "zero rates linear in r·t (piecewise-flat forwards).")
+    if ccy == pccy:
+        und = curve
+    else:   # quanto: dividends live in the underlying currency → its own (default) curve
+        und, _ = _safe_bootstrap(market_quotes(ccy)[0], ccy)
+    return (curve.shifted(shift_bp) if shift_bp else curve), und, src
+
+
+def dividends_block(ticker: str, ccy: str, spot: float, tenor: float,
+                    und_curve: Curve) -> tuple[DividendCurve, str]:
+    """Editable dividend forward curve on annual buckets up to maturity."""
+    n = max(1, math.ceil(tenor - 1e-9))
+    times = [float(k) for k in range(1, n + 1)]
+    labels = [f"Y{k} · {k - 1}–{k}Y" for k in range(1, n + 1)]
+    q0, q_src = default_div_yield(ticker, spot)
+    flat = DividendCurve(tuple(times), (q0 / 100,) * n)
+    mode = st.radio("Quote", DIV_MODES, horizontal=True, key="sp_div_mode",
+                    help="Dividend points: expected dividends paid in each year (index points "
+                         "or currency per share, dividend-futures style), converted into "
+                         "forward yields. Forward yield: continuous yield q_k on each bucket.")
+    if mode == DIV_MODES[0]:
+        unit = "pts" if ticker.startswith("^") else f"{ccy}/sh"
+        col = f"Dividend ({unit})"
+        # Defaults from the market (unedited) curve so that editing rates keeps the table.
+        base_curve, _ = _safe_bootstrap(market_quotes(ccy)[0], ccy)
+        pts = dividend_points_from_curve(flat, spot, base_curve)
+        df = pd.DataFrame({"Period": labels, col: np.round(pts, 2)})
+        ed = st.data_editor(df, key=f"sp_divpts_{ticker}_{n}", hide_index=True,
+                            disabled=["Period"], width="stretch",
+                            column_config={col: st.column_config.NumberColumn(
+                                format="%.2f", min_value=0.0, step=0.01)})
+        try:
+            curve = dividend_curve_from_points([float(x) if pd.notna(x) else 0.0
+                                                for x in ed[col]], times, spot, und_curve)
+        except ValueError as e:
+            st.error(f"{e}: flat {q0:.2f}% used.")
+            curve = flat
+    else:
+        col = "Fwd yield (%)"
+        df = pd.DataFrame({"Period": labels, col: [q0] * n})
+        ed = st.data_editor(df, key=f"sp_divyld_{ticker}_{n}", hide_index=True,
+                            disabled=["Period"], width="stretch",
+                            column_config={col: st.column_config.NumberColumn(
+                                format="%.2f", min_value=0.0, max_value=30.0, step=0.05)})
+        curve = DividendCurve(tuple(times), tuple(float(x) / 100 if pd.notna(x) else 0.0
+                                                  for x in ed[col]))
+    implied = " · ".join(f"{q * 100:.2f}%" for q in curve.yields)
+    st.caption(f"Default: flat {q0:.2f}% ({q_src}). Implied forward yields q_k: {implied}. "
+               "Flat extrapolation beyond the last bucket.")
+    return curve, f"flat {q0:.2f}% default ({q_src})"
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -150,20 +230,20 @@ def render():
         a.metric("Spot", f"{spot:,.2f} {ccy}",
                  f"{(spot / hist.iloc[-2] - 1) * 100:+.2f}%" if len(hist) > 1 else None)
         b.metric("Realised vol 1Y", f"{rvol:.1f}%")
-        ois, ois_src = ois_rate(pccy)
         a, b = st.columns(2)
         vol = a.number_input("Implied volatility σ (%)", 1.0, 150.0, round(rvol, 1), 0.5,
                              key=f"sp_vol_{ticker}",
                              help="Enter the implied vol (defaults to 1Y realised as a proxy)")
-        rate = b.number_input(f"OIS rate r {pccy} (%)", -1.0, 20.0,
-                              round(ois, 3) if ois is not None else DEFAULT_RATE[pccy], 0.01,
-                              format="%.3f", key=f"sp_rate_{pccy}",
-                              help=f"Product-currency rate. Default: latest {ois_src} fixing "
-                                   "(flat OIS curve), continuous compounding")
-        div = st.number_input("Implied dividend yield q (%)", 0.0, 15.0, 2.5, 0.1,
-                              key=f"sp_div_{ticker}")
-
+        shift = b.number_input("OIS curve shift (bp)", -500.0, 500.0, 0.0, 5.0,
+                               format="%.0f", key="sp_ois_shift",
+                               help="Parallel scenario shift of the zero rates of the OIS curve")
         quanto = pccy != ccy
+        tab_r, tab_d = st.tabs([f"{pccy} OIS curve", "Dividend forwards"])
+        with tab_r:
+            rate_curve, und_curve, ois_src = rates_block(pccy, ccy, shift)
+        with tab_d:
+            div_curve, div_src = dividends_block(ticker, ccy, spot, tenor, und_curve)
+
         fx_vol = fx_corr = 0.0
         if quanto:
             pair = f"{ccy}{pccy}"
@@ -186,11 +266,16 @@ def render():
             seed = int(b.number_input("Sobol scramble seed", 0, 10_000, 42, 1, key="sp_seed"))
             st.caption("Black-Scholes, Quasi-Monte Carlo (scrambled Sobol, Z = Φ⁻¹(U)), "
                        "daily steps to maturity. Same seed across Greek bumps.")
-        st.caption(f"S0 = {spot:,.2f} (Yahoo last close) · r default: {ois_src}")
+        st.caption(f"S0 = {spot:,.2f} (Yahoo last close) · OIS: {ois_src} · "
+                   f"dividends: {div_src}")
 
+        T = float(tenor)
+        rate = float(rate_integral(rate_curve, T)) / T * 100      # zero rate to maturity
+        div = div_curve.average(T) * 100                          # average yield to maturity
         market = MarketData(underlying=name, ticker=ticker, currency=ccy, spot=spot,
-                            volatility=float(vol), rate=float(rate), dividend_yield=float(div),
-                            fx_vol=float(fx_vol), fx_corr=float(fx_corr))
+                            volatility=float(vol), rate=rate, dividend_yield=div,
+                            fx_vol=float(fx_vol), fx_corr=float(fx_corr),
+                            rate_curve=rate_curve, div_curve=div_curve)
         model = ModelSettings(n_paths=n_paths, seed=seed)
 
     # --------------------------------------------------------------------------
@@ -273,7 +358,7 @@ def render():
         if coupon_barrier is not None:
             kv.append(("Coupon barrier", f"{coupon_barrier:.0f}% · memory {'on' if snowball else 'off'}"))
         kv.append(("Capital barrier", f"{capital_barrier:.0f}% · {barrier_type.lower()}"))
-        mkt = f"σ {vol:.1f}% · r {rate:.2f}% · q {div:.1f}%"
+        mkt = f"σ {vol:.1f}% · r(0,T) {rate:.2f}% · q(0,T) {div:.2f}%"
         if quanto:
             mkt += f" · σFX {fx_vol:.1f}% · ρ {fx_corr:+.2f}"
         kv.append(("Market", mkt))
@@ -379,6 +464,71 @@ def render():
     with c3:
         schedule_table()
 
+    # --------------------------------------------------------------------------
+    # 6. Rate & dividend term structures used by the pricer
+    # --------------------------------------------------------------------------
+    st.markdown("### Rate & dividend curves")
+    d1, d2 = st.columns(2, gap="medium")
+    obs_t = np.array([r["t"] for r in sched])
+
+    @safe("OIS curve chart")
+    def ois_chart():
+        horizon = max(T, 1.0) * 1.15
+        t = np.linspace(1 / 52, horizon, 200)
+        z = rate_integral(rate_curve, t) / t * 100
+        h = 0.25
+        fwd = (rate_integral(rate_curve, t + h) - rate_integral(rate_curve, t)) / h * 100
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=t, y=z, name="Zero rate (cont.)",
+                                 line=dict(color=BLUE, width=2)))
+        fig.add_trace(go.Scatter(x=t, y=fwd, name="3M forward (cont.)",
+                                 line=dict(color=AMBER, width=1.5, dash="dot")))
+        fig.add_trace(go.Scatter(x=obs_t, y=rate_integral(rate_curve, obs_t) / obs_t * 100,
+                                 mode="markers", name="Observation dates",
+                                 marker=dict(color=GREEN, size=7)))
+        fig.add_vline(x=T, line=dict(color=DIM, dash="dash", width=1),
+                      annotation_text="maturity", annotation_font=dict(color=DIM, size=10))
+        fig.update_layout(template=TEMPLATE, height=CHART_H, hovermode="x unified",
+                          title=dict(text=f"{pccy} OIS curve"
+                                          + (f" (shift {shift:+.0f} bp)" if shift else ""),
+                                     x=0, font=dict(size=13)),
+                          margin=dict(l=10, r=10, t=40, b=10),
+                          legend=dict(orientation="h", y=-0.15, x=0),
+                          xaxis_title="Years", yaxis_title="%")
+        st.plotly_chart(fig, width="stretch", key="sp_ois_chart")
+
+    @safe("Dividend curve chart")
+    def div_chart():
+        times = np.array(div_curve.times)
+        starts = np.concatenate(([0.0], times[:-1]))
+        pts = dividend_points_from_curve(div_curve, spot, und_curve)
+        fig = go.Figure()
+        fig.add_trace(go.Bar(x=(starts + times) / 2, y=pts, width=(times - starts) * 0.6,
+                             name=f"Dividends / year ({ccy})", marker_color=BLUE,
+                             opacity=0.75))
+        fig.add_trace(go.Scatter(x=np.column_stack([starts, times]).ravel(),
+                                 y=np.repeat(np.array(div_curve.yields) * 100, 2),
+                                 name="Forward yield q_k (%)", yaxis="y2",
+                                 line=dict(color=AMBER, width=2)))
+        t = np.linspace(0, max(T, 1.0), 120)
+        fig.add_trace(go.Scatter(x=t, y=market.forward(t) / spot * 100 - 100, yaxis="y2",
+                                 name=f"Forward F(0,t)/S − 1 ({pccy} measure, %)",
+                                 line=dict(color=GREEN, width=1.5, dash="dot")))
+        fig.update_layout(template=TEMPLATE, height=CHART_H, hovermode="x unified",
+                          title=dict(text=f"{name} · dividend forwards & equity forward",
+                                     x=0, font=dict(size=13)),
+                          margin=dict(l=10, r=10, t=40, b=10),
+                          legend=dict(orientation="h", y=-0.15, x=0),
+                          xaxis_title="Years",
+                          yaxis=dict(title=f"Dividends ({ccy})", showgrid=False),
+                          yaxis2=dict(title="%", overlaying="y", side="right"))
+        st.plotly_chart(fig, width="stretch", key="sp_div_chart")
+
+    with d1:
+        ois_chart()
+    with d2:
+        div_chart()
+
     with st.expander("Methodology & pricer files"):
         st.markdown(
             "- One module per product in `pricing/`: `reverse_convertible.py`, "
@@ -387,18 +537,34 @@ def render():
             "- Greeks (`pricing/base.py`) by bump-and-reprice: Delta & Gamma ±1% spot, "
             "Vega +1 vol pt, Rho +1 bp, Duration = −(1/P)·∂P/∂r.\n"
             "- Barriers are expressed in % of the initial fixing S0 (= Yahoo last close). "
-            "Discounting at the OIS rate of the product currency + issuer funding spread "
-            "(bp), continuous compounding; the funding spread does not enter the drift. "
             "S0 is held fixed while spot is bumped for Delta/Gamma.\n"
-            "- Currency: when the product currency differs from the underlying currency the "
-            "product is quanto: drift r − q − ρ·σ·σ_FX, with r the product-currency OIS rate "
-            "and σ_FX, ρ defaulting to 1Y realised values (Yahoo FX).\n"
-            "- Reverse Convertible: Black-Scholes, Quasi-Monte Carlo with a scrambled Sobol "
-            "sequence (one dimension per daily step, Z = Φ⁻¹(U)), "
-            "FV = Σ C·DF(0,t_k) + DF(0,T)·mean(N[1 − I(1 − S_T/S0)⁺]).\n"
-            "- RC Autocallable: exact BSM steps between observation dates (Sobol dimension "
-            "d = n dates, daily grid if American barrier); first autocall date τ per path, "
-            "Price = mean of Σ DF(0,t_i)·CF_i.\n"
+            "- **OIS curve** (product currency): editable quotes, ≤1Y money-market rates and "
+            ">1Y par OIS swap rates (defaults: overnight fixing €STR/SOFR/TONA at the short "
+            "end, ECB AAA / US Treasury par yields as proxies beyond 1Y), bootstrapped as on "
+            "the Swaps page. R(t) = ∫₀ᵗ r(u)du = z(t)·t, interpolation linear in z·t "
+            "(piecewise-flat forwards), flat-zero extrapolation. Each cash flow is discounted "
+            "at its own date: DF(0,t) = e^{−R(t) − s_f·t}, s_f = issuer funding spread "
+            "(discounting only, not in the drift). Rho / Duration = +1 bp parallel shift of "
+            "the zero curve; the 'OIS curve shift' input is a scenario shift.\n"
+            "- **Dividend forward curve**: piecewise-constant continuous yields q_k on annual "
+            "buckets up to maturity, Q(t) = ∫₀ᵗ q(u)du, flat extrapolation. Quoted either as "
+            "forward yields, or as dividend points D_k (expected dividends paid in year k, "
+            "dividend-futures style), converted by solving "
+            "D_k = q_k·F(0,t_{k−1})·(e^{(r_k−q_k)Δ} − 1)/(r_k − q_k) with r_k the forward "
+            "rate of the underlying-currency OIS curve and F the forward. Defaults: trailing "
+            "12M dividends / spot (stocks, Yahoo), indicative yields (indices; DAX is a "
+            "total-return index, q = 0). Yields are kept fixed when spot is bumped.\n"
+            "- **Drift**: on each simulation step [t_{j−1}, t_j] the log-drift is "
+            "ΔR − ΔQ − (ρ·σ·σ_FX + σ²/2)·Δt, i.e. the forward F(0,t) = S·e^{R(t) − Q(t) − "
+            "ρσσ_FX·t} is matched at every date (flat curves give back r − q − ρσσ_FX). "
+            "Quanto (product currency ≠ underlying currency): R from the product-currency "
+            "curve, σ_FX, ρ defaulting to 1Y realised values (Yahoo FX).\n"
+            "- Reverse Convertible: Black-Scholes with deterministic r(t), q(t), Quasi-Monte "
+            "Carlo with a scrambled Sobol sequence (one dimension per daily step, "
+            "Z = Φ⁻¹(U)), FV = Σ C·DF(0,t_k) + DF(0,T)·mean(N[1 − I(1 − S_T/S0)⁺]).\n"
+            "- RC Autocallable: exact BSM steps between observation dates with the curve "
+            "drift of each period (Sobol dimension d = n dates, daily grid if American "
+            "barrier); first autocall date τ per path, Price = mean of Σ DF(0,t_i)·CF_i.\n"
             "- Athena & Phoenix: same engine (`pricing/autocall.py`) with conditional coupons – "
             "Athena: coupon barrier = autocall barrier, memory; Phoenix: coupon barrier between "
             "capital and autocall barriers, memory if snowball = Yes.\n"

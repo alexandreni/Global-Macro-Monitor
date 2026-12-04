@@ -1,6 +1,7 @@
 """Shared helpers and styles for the Smart Pricing sub-pages."""
 import html
 import math
+from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
@@ -106,6 +107,84 @@ def ois_rate(ccy: str) -> tuple[float | None, str]:
         return float(s.iloc[-1]), f"{OIS_SOURCES[ccy]} {s.index[-1]:%d %b %Y}"
     except Exception:  # noqa: BLE001
         return None, "unavailable"
+
+
+# ---- OIS curve quotes (shared by the Swaps and Structured Products pages) ----------
+OIS_INDEX = {"EUR": "€STR", "USD": "SOFR", "GBP": "SONIA", "JPY": "TONA", "CHF": "SARON"}
+CURVE_TENORS = ["1M", "3M", "6M", "1Y", "2Y", "3Y", "5Y", "7Y", "10Y", "15Y", "20Y", "30Y"]
+USD_FRED = {"3M": "DGS3MO", "6M": "DGS6MO", "1Y": "DGS1", "2Y": "DGS2", "3Y": "DGS3",
+            "5Y": "DGS5", "7Y": "DGS7", "10Y": "DGS10", "20Y": "DGS20", "30Y": "DGS30"}
+
+
+def _overnight(ccy: str) -> tuple[float | None, str]:
+    if ccy in ("EUR", "USD", "JPY"):
+        return ois_rate(ccy)
+    try:
+        s = (data.fred_series("IUDSOIA", "2025-01-01") if ccy == "GBP"
+             else data.snb_saron("2025-01-01")).dropna()
+        return float(s.iloc[-1]), f"{OIS_INDEX[ccy]} {s.index[-1]:%d %b %Y}"
+    except Exception:  # noqa: BLE001
+        return None, "unavailable"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def market_quotes(ccy: str) -> tuple[dict[str, float], str]:
+    """Default curve quotes {tenor: %}: overnight fixing at the short end, government par
+    yields as a proxy of OIS par swap rates beyond 1Y (no free swap feed)."""
+    on, on_src = _overnight(ccy)
+    if on is None:
+        on, on_src = RATE_FALLBACK.get(ccy, 2.0), "default"
+    q = {t: on for t in CURVE_TENORS}
+    src = f"flat {on_src} fixing"
+    start = (date.today() - timedelta(days=45)).isoformat()
+    try:
+        if ccy == "EUR":
+            long_t = tuple(t for t in CURVE_TENORS if t.endswith("Y"))
+            row = data.ecb_yield_curve(long_t, start).dropna(how="all").iloc[-1]
+            q.update({t: float(row[t]) for t in long_t if t in row and np.isfinite(row[t])})
+            src = f"≤6M: {on_src} · ≥1Y: ECB AAA govt par yields {row.name:%d %b} (proxy)"
+        elif ccy == "USD":
+            last = {}
+            for t, sid in USD_FRED.items():
+                s = data.fred_series(sid, start).dropna()
+                if not s.empty:
+                    last[t] = float(s.iloc[-1])
+            if "10Y" in last and "20Y" in last:
+                last["15Y"] = (last["10Y"] + last["20Y"]) / 2
+            q.update(last)
+            src = f"1M: {on_src} · ≥3M: US Treasury CMT (proxy)"
+    except Exception:  # noqa: BLE001
+        pass
+    return {k: round(v, 4) for k, v in q.items()}, src
+
+
+# ---- Dividend defaults -------------------------------------------------------------
+# Indicative dividend yields (%) for the index underlyings: no free dividend-futures feed.
+# The DAX (^GDAXI) is a total-return index: dividends are reinvested, so q = 0.
+INDEX_DIV_YIELD = {"^STOXX50E": 3.0, "^FCHI": 3.0, "^GDAXI": 0.0, "^GSPC": 1.3,
+                   "^NDX": 0.7, "^N225": 1.8}
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def default_div_yield(ticker: str, spot: float) -> tuple[float, str]:
+    """(dividend yield %, source): trailing 12M cash dividends / spot for single stocks
+    (Yahoo), indicative level for indices, 2.5% otherwise."""
+    if ticker in INDEX_DIV_YIELD:
+        q = INDEX_DIV_YIELD[ticker]
+        return q, ("total-return index (q = 0)" if q == 0 else "indicative index yield")
+    try:
+        import yfinance as yf
+        divs = yf.Ticker(ticker).dividends
+        if divs is not None and not divs.empty and spot > 0:
+            idx = divs.index.tz_localize(None) if divs.index.tz is not None else divs.index
+            cutoff = pd.Timestamp.today() - pd.DateOffset(years=1)
+            ttm = float(divs[idx >= cutoff].sum())
+            if ttm > 0:
+                return round(ttm / spot * 100, 2), f"trailing 12M dividends {ttm:,.2f} (Yahoo)"
+            return 0.0, "no dividend over the last 12M (Yahoo)"
+    except Exception:  # noqa: BLE001
+        pass
+    return 2.5, "default (editable)"
 
 
 def realised_vol(s: pd.Series, days: int = 252) -> float:

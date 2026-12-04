@@ -6,7 +6,7 @@ N        nominal                         P_issue  issue price, % of N
 S0       initial fixing (Yahoo spot)     S_T      underlying at maturity
 T        maturity (years)                B        barrier, % of S0;  H = B·S0
 c        annual coupon (guaranteed)      f        coupons per year;  n = T·f
-r        risk-free rate (OIS)            q        implied dividend yield
+R(t)     ∫_0^t r(u)du, OIS curve         Q(t)     ∫_0^t q(u)du, dividend forward curve
 σ        implied volatility              C = N·c / f   coupon per period
 
 Payoff at maturity
@@ -17,15 +17,17 @@ Payoff at maturity
 
 With an American barrier, the indicator becomes 1{min_t S_t < H} (daily monitoring).
 
-Dynamics (daily, Δt = 1/252):
-    S_{t+Δt} = S_t · exp[(r − q − ρσσ_FX − σ²/2)Δt + σ√Δt · Z],   Z = Φ⁻¹(U),  U ~ Sobol(0,1)^d
-    (r = OIS rate of the product currency; ρσσ_FX = quanto adjustment, 0 if the
-    product is paid in the underlying currency)
+Dynamics (daily, Δt = 1/252, deterministic term structures of r and q):
+    S_{t+Δt} = S_t · exp[ΔR − ΔQ − (ρσσ_FX + σ²/2)Δt + σ√Δt · Z],   Z = Φ⁻¹(U),  U ~ Sobol(0,1)^d
+    ΔR = R(t+Δt) − R(t) from the OIS curve of the product currency, ΔQ = Q(t+Δt) − Q(t)
+    from the dividend forward curve; ρσσ_FX = quanto adjustment, 0 if the product is paid
+    in the underlying currency. European barrier: only S_T matters, so the log-drift
+    collapses to R(T) − Q(T) − (ρσσ_FX + σ²/2)T.
 
 Valuation
 ---------
-    PV_coupons = Σ_k C · e^{−(r+s_f) t_k},   t_k = k / f
-    PV_capital = DF(0,T) · (1/M) Σ_i R_i,    DF(0,T) = e^{−(r+s_f)T}
+    PV_coupons = Σ_k C · DF(0,t_k),          t_k = k / f
+    PV_capital = DF(0,T) · (1/M) Σ_i R_i,    DF(0,t) = e^{−R(t) − s_f·t}
     FV = PV_coupons + PV_capital           → returned in % of N
 (s_f is the issuer funding spread, 0 bp by default: it only affects discounting.)
 """
@@ -71,8 +73,6 @@ class ReverseConvertible(Pricer):
         n = max(1, round(T * f))
         c = terms.coupon_pa / 100
         B = terms.capital_barrier / 100
-        r = (market.rate + terms.discount_spread) / 100   # discounting: OIS + funding
-        mu = market.growth_rate / 100                     # r − q − ρσσ_FX (quanto)
         sigma = market.volatility / 100
         S0, S = market.s0, market.spot
         N = 1.0                                   # work per unit of nominal → % output
@@ -80,7 +80,7 @@ class ReverseConvertible(Pricer):
         n_steps = max(1, round(T * DAYS_PER_YEAR))
         dt = T / n_steps
         M = int(model.n_paths)
-        drift = (mu - 0.5 * sigma ** 2) * dt
+        drift = market.log_drift(np.arange(n_steps + 1) * dt)   # per daily step (curves)
         vol_step = sigma * np.sqrt(dt)
 
         # ---- simulate S_T (and the knock-in event) -------------------------
@@ -88,7 +88,7 @@ class ReverseConvertible(Pricer):
         if terms.barrier_type == "American":
             log_st, knocked = _log_paths_stats(n_steps, M, model.seed, drift, vol_step, log_h)
         else:
-            log_st = n_steps * drift + vol_step * _terminal_brownian(n_steps, M, model.seed)
+            log_st = drift.sum() + vol_step * _terminal_brownian(n_steps, M, model.seed)
             knocked = log_st < log_h
         perf = (S / S0) * np.exp(log_st)          # S_T / S0
 
@@ -98,8 +98,8 @@ class ReverseConvertible(Pricer):
         # ---- discounting ------------------------------------------------------
         t_k = np.arange(1, n + 1) / f
         coupon = N * c / f                        # C
-        pv_coupons = float(np.sum(coupon * np.exp(-r * t_k)))
-        df_T = np.exp(-r * T)
+        pv_coupons = float(np.sum(coupon * market.discount(t_k, terms.discount_spread)))
+        df_T = float(market.discount(T, terms.discount_spread))
         pv_capital = float(df_T * redemption.mean())
         fv = pv_coupons + pv_capital
         se = float(df_T * redemption.std(ddof=1) / np.sqrt(M))   # MC-equivalent std error

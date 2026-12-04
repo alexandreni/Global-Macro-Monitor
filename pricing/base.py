@@ -10,6 +10,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
+import numpy as np
+
+from pricing.curves import Curve, DividendCurve, rate_integral
+
 FREQUENCIES = {"Quarterly": 4, "Semi-annual": 2, "Annual": 1}
 
 
@@ -51,17 +55,22 @@ class ProductTerms:
 
 @dataclass(frozen=True)
 class MarketData:
-    """Market inputs. Rates / yields / vol in %, spot in underlying currency."""
+    """Market inputs. Rates / yields / vol in %, spot in underlying currency.
+
+    `rate_curve` (OIS curve of the product currency) and `div_curve` (dividend forward
+    curve) are optional: when absent, the flat `rate` / `dividend_yield` are used."""
     underlying: str
     ticker: str
     currency: str            # underlying currency
     spot: float
     volatility: float        # % (implied or realised proxy)
-    rate: float              # OIS rate of the product currency, % continuous
-    dividend_yield: float    # % continuous
+    rate: float              # flat OIS rate of the product currency, % continuous (fallback)
+    dividend_yield: float    # flat dividend yield, % continuous (fallback)
     fx_vol: float = 0.0      # quanto only: vol of the FX rate (product ccy per underlying ccy), %
     fx_corr: float = 0.0     # quanto only: correlation(underlying, FX rate)
     strike: float | None = None  # initial fixing S0 (None = spot, i.e. product struck today)
+    rate_curve: Curve | None = None          # OIS zero curve, product currency
+    div_curve: DividendCurve | None = None   # forward dividend yields by bucket
 
     @property
     def s0(self) -> float:
@@ -72,10 +81,52 @@ class MarketData:
         """ρ·σ_S·σ_FX in % (0 when the product is paid in the underlying currency)."""
         return self.fx_corr * self.volatility * self.fx_vol / 100
 
-    @property
-    def growth_rate(self) -> float:
-        """Risk-neutral drift of the underlying in the product measure, % (r − q − ρσσ_FX)."""
-        return self.rate - self.dividend_yield - self.quanto_adjustment
+    # ---- term structures (t in years, vectorised) -------------------------------------
+    def rate_integral(self, t) -> np.ndarray:
+        """R(t) = ∫_0^t r(u) du of the product-currency OIS curve."""
+        if self.rate_curve is None:
+            return np.asarray(t, dtype=float) * self.rate / 100
+        return rate_integral(self.rate_curve, t)
+
+    def div_integral(self, t) -> np.ndarray:
+        """Q(t) = ∫_0^t q(u) du of the dividend forward curve."""
+        if self.div_curve is None:
+            return np.asarray(t, dtype=float) * self.dividend_yield / 100
+        return self.div_curve.integral(t)
+
+    def discount(self, t, spread_pct: float = 0.0) -> np.ndarray:
+        """DF(0,t) = e^{−R(t) − s·t}  (OIS curve + funding spread s, in %)."""
+        t = np.asarray(t, dtype=float)
+        return np.exp(-self.rate_integral(t) - spread_pct / 100 * t)
+
+    def log_drift(self, t) -> np.ndarray:
+        """Risk-neutral log-drift on each step of the grid t = [t_0, t_1, …]:
+        ∫ (r(u) − q(u) − ρσσ_FX − σ²/2) du over [t_{j−1}, t_j]  (length len(t) − 1)."""
+        t = np.asarray(t, dtype=float)
+        sigma = self.volatility / 100
+        g = (self.rate_integral(t) - self.div_integral(t)
+             - (self.quanto_adjustment / 100 + 0.5 * sigma ** 2) * t)
+        return np.diff(g)
+
+    def zero_rate(self, t: float) -> float:
+        """Zero rate to t, % (continuous)."""
+        return float(self.rate_integral(t)) / t * 100 if t > 0 else self.rate
+
+    def avg_dividend_yield(self, t: float) -> float:
+        """Average dividend yield over [0, t], % (continuous)."""
+        return float(self.div_integral(t)) / t * 100 if t > 0 else self.dividend_yield
+
+    def forward(self, t) -> np.ndarray:
+        """Quanto-adjusted forward of the underlying in the product measure."""
+        t = np.asarray(t, dtype=float)
+        return self.spot * np.exp(self.rate_integral(t) - self.div_integral(t)
+                                  - self.quanto_adjustment / 100 * t)
+
+    def rates_shifted(self, bp: float) -> "MarketData":
+        """Parallel shift of the OIS curve (zero rates) by `bp` basis points."""
+        return replace(self, rate=self.rate + bp / 100,
+                       rate_curve=None if self.rate_curve is None
+                       else self.rate_curve.shifted(bp))
 
 
 @dataclass(frozen=True)
@@ -103,7 +154,7 @@ GREEKS = {
     "Delta": ("% / 1% spot", "Change in price (pts of notional) for a +1% move in spot"),
     "Gamma": ("Δ / 1% spot", "Change in delta for a +1% move in spot"),
     "Vega": ("% / 1 vol pt", "Change in price for +1 volatility point"),
-    "Rho": ("% / +1 bp", "Change in price for a +1 bp parallel shift in rates"),
+    "Rho": ("% / +1 bp", "Change in price for a +1 bp parallel shift of the OIS curve"),
     "Duration": ("years", "Modified duration: −(1/P)·∂P/∂r"),
 }
 
@@ -158,8 +209,8 @@ class Pricer:
         gamma = up - 2 * base + dn                     # Δdelta per 1% spot
         v_up = self.price(terms, replace(market, volatility=market.volatility + 1), model)
         vega = v_up - base
-        r_up = self.price(terms, replace(market, rate=market.rate + 0.01), model)
-        rho = r_up - base                              # per +1 bp
+        r_up = self.price(terms, market.rates_shifted(1.0), model)
+        rho = r_up - base                              # per +1 bp parallel OIS shift
         duration = -(rho / 1e-4) / base if base else float("nan")
         return {"Delta": delta, "Gamma": gamma, "Vega": vega, "Rho": rho,
                 "Duration": duration}

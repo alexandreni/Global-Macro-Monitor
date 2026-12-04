@@ -8,73 +8,26 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from core import data
 from core.ui import BLUE, DIM, GREEN, RED, TEMPLATE, safe
 from pricing import linear as ln
-from views.sp_common import (AMBER, RATE_FALLBACK, default_rate, kv_grid, ois_rate,
-                             pick_underlying, price_card, tile_row)
+from views.sp_common import (AMBER, OIS_INDEX, RATE_FALLBACK, default_rate, kv_grid,
+                             market_quotes, pick_underlying, price_card, tile_row)
 
 CHART_H = 360
 CURVE_CCYS = ["EUR", "USD", "GBP", "JPY", "CHF"]
-OIS_INDEX = {"EUR": "€STR", "USD": "SOFR", "GBP": "SONIA", "JPY": "TONA", "CHF": "SARON"}
 # OIS swap market conventions: (fixed freq, fixed day count, float freq, float day count)
 IRS_CONV = {"EUR": ("Annual", "Act/360", "Annual", "Act/360"),
             "USD": ("Annual", "Act/360", "Annual", "Act/360"),
             "GBP": ("Annual", "Act/365F", "Annual", "Act/365F"),
             "JPY": ("Annual", "Act/365F", "Annual", "Act/365F"),
             "CHF": ("Annual", "Act/360", "Annual", "Act/360")}
-CURVE_TENORS = ["1M", "3M", "6M", "1Y", "2Y", "3Y", "5Y", "7Y", "10Y", "15Y", "20Y", "30Y"]
 SWAP_TENORS = ["1Y", "2Y", "3Y", "4Y", "5Y", "7Y", "10Y", "12Y", "15Y", "20Y", "25Y", "30Y"]
 FXS_TENORS = {"1W": 0, "1M": 1, "2M": 2, "3M": 3, "6M": 6, "9M": 9, "1Y": 12, "2Y": 24}
-USD_FRED = {"3M": "DGS3MO", "6M": "DGS6MO", "1Y": "DGS1", "2Y": "DGS2", "3Y": "DGS3",
-            "5Y": "DGS5", "7Y": "DGS7", "10Y": "DGS10", "20Y": "DGS20", "30Y": "DGS30"}
 
 
 # --------------------------------------------------------------------------
-# Market curve (proxies, editable)
+# Market curve (proxies, editable): quotes built in views/sp_common.market_quotes
 # --------------------------------------------------------------------------
-def _overnight(ccy: str) -> tuple[float | None, str]:
-    if ccy in ("EUR", "USD", "JPY"):
-        return ois_rate(ccy)
-    try:
-        s = (data.fred_series("IUDSOIA", "2025-01-01") if ccy == "GBP"
-             else data.snb_saron("2025-01-01")).dropna()
-        return float(s.iloc[-1]), f"{OIS_INDEX[ccy]} {s.index[-1]:%d %b %Y}"
-    except Exception:  # noqa: BLE001
-        return None, "unavailable"
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def market_quotes(ccy: str) -> tuple[dict[str, float], str]:
-    """Default curve quotes {tenor: %}: overnight fixing at the short end, government par
-    yields as a proxy of OIS par swap rates beyond 1Y (no free swap feed)."""
-    on, on_src = _overnight(ccy)
-    if on is None:
-        on, on_src = RATE_FALLBACK.get(ccy, 2.0), "default"
-    q = {t: on for t in CURVE_TENORS}
-    src = f"flat {on_src} fixing"
-    start = (date.today() - timedelta(days=45)).isoformat()
-    try:
-        if ccy == "EUR":
-            long_t = tuple(t for t in CURVE_TENORS if t.endswith("Y"))
-            row = data.ecb_yield_curve(long_t, start).dropna(how="all").iloc[-1]
-            q.update({t: float(row[t]) for t in long_t if t in row and np.isfinite(row[t])})
-            src = f"≤6M: {on_src} · ≥1Y: ECB AAA govt par yields {row.name:%d %b} (proxy)"
-        elif ccy == "USD":
-            last = {}
-            for t, sid in USD_FRED.items():
-                s = data.fred_series(sid, start).dropna()
-                if not s.empty:
-                    last[t] = float(s.iloc[-1])
-            if "10Y" in last and "20Y" in last:
-                last["15Y"] = (last["10Y"] + last["20Y"]) / 2
-            q.update(last)
-            src = f"1M: {on_src} · ≥3M: US Treasury CMT (proxy)"
-    except Exception:  # noqa: BLE001
-        pass
-    return {k: round(v, 4) for k, v in q.items()}, src
-
-
 def curve_editor(ccy: str) -> tuple[dict[str, float], str]:
     quotes, src = market_quotes(ccy)
     df = pd.DataFrame({"Tenor": list(quotes), "Rate (%)": list(quotes.values())})
