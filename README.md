@@ -28,6 +28,27 @@ views/commodity.py      # gold, silver, WTI vs Brent, copper, wheat
 views/macro.py          # CPI / core CPI, GDP, PMIs, unemployment (EZ, CN, JP, US, FR), news
 ```
 
+## Watch-list storage (local and Streamlit Cloud)
+
+Without configuration, watch-lists are saved in `user_data/watchlists.json` (not in git,
+so a Streamlit Cloud deployment starts with the example list and loses changes on restart).
+To share the same lists between your computer and Streamlit Cloud, store them in a
+**secret GitHub Gist**:
+
+1. Create a GitHub token with the **Gists: read and write** permission only
+   (Settings › Developer settings › Fine-grained tokens › Account permissions › Gists).
+2. Put it in `.streamlit/secrets.toml` (ignored by git):
+   ```toml
+   [watchlist]
+   github_token = "github_pat_..."
+   ```
+3. Run `python -m core.watchlist create-gist`: it creates the secret gist from your local
+   lists and prints its id. Add `gist_id = "..."` under `[watchlist]` in the same file.
+4. Copy the `[watchlist]` block into the Streamlit Cloud app's **Settings › Secrets**.
+
+If the gist cannot be reached, the page shows a warning and does not save, so the stored
+lists are never overwritten.
+
 ## Data sources & methodology
 
 | Block | Source | Note |

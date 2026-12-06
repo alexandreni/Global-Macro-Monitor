@@ -142,15 +142,114 @@ def _clean(doc) -> dict:
     return {"active": active if active in lists else next(iter(lists)), "lists": lists}
 
 
-def load() -> dict:
+def _load_file() -> dict | None:
     try:
         with STORE.open(encoding="utf-8") as f:
             return _clean(json.load(f))
     except (OSError, ValueError, AttributeError, TypeError):
-        return copy.deepcopy(DEFAULT)
+        return None
+
+
+# ---- Optional shared storage: a secret GitHub Gist ---------------------------
+# Streamlit Cloud wipes its disk on every restart and user_data/ is not in git, so
+# with these secrets (local .streamlit/secrets.toml and the Cloud app's Secrets):
+#     [watchlist]
+#     github_token = "github_pat_..."   # token with the Gists read & write permission
+#     gist_id = "0123abcd..."           # created by: python -m core.watchlist create-gist
+# both the local app and the Cloud app read and write the same lists.
+GIST_FILE = "watchlists.json"
+GIST_API = "https://api.github.com/gists"
+GIST_TTL = 20                       # seconds a loaded document is reused (fewer API calls)
+_gist_cache: dict = {"doc": None, "at": 0.0, "error": None}
+
+
+def _gist_config() -> tuple[str, str] | None:
+    try:
+        import streamlit as st
+        cfg = st.secrets.get("watchlist") or {}
+        token, gist_id = cfg.get("github_token"), cfg.get("gist_id")
+    except Exception:  # noqa: BLE001 - no secrets file: local storage only
+        return None
+    return (str(token), str(gist_id)) if token and gist_id else None
+
+
+def _gist_headers(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28"}
+
+
+def _gist_read(token: str, gist_id: str) -> dict | None:
+    """The stored document, or None if the gist has no valid watch-list yet."""
+    import requests
+    r = requests.get(f"{GIST_API}/{gist_id}", headers=_gist_headers(token), timeout=15)
+    r.raise_for_status()
+    f = (r.json().get("files") or {}).get(GIST_FILE)
+    if not f:
+        return None
+    content = f.get("content") or ""
+    if f.get("truncated") and f.get("raw_url"):
+        raw = requests.get(f["raw_url"], headers=_gist_headers(token), timeout=15)
+        raw.raise_for_status()
+        content = raw.text
+    try:
+        return _clean(json.loads(content))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def _gist_write(token: str, gist_id: str, doc: dict) -> None:
+    import requests
+    r = requests.patch(f"{GIST_API}/{gist_id}", headers=_gist_headers(token), timeout=15,
+                       json={"files": {GIST_FILE: {
+                           "content": json.dumps(doc, indent=2, ensure_ascii=False)}}})
+    r.raise_for_status()
+
+
+def storage_status() -> str | None:
+    """Warning for the page when the shared storage could not be read."""
+    return _gist_cache["error"] if _gist_config() else None
+
+
+def load() -> dict:
+    gist = _gist_config()
+    if not gist:
+        return _load_file() or copy.deepcopy(DEFAULT)
+    import time
+    if _gist_cache["doc"] is not None and time.time() - _gist_cache["at"] < GIST_TTL:
+        return copy.deepcopy(_gist_cache["doc"])
+    try:
+        doc = _gist_read(*gist)
+        if doc is None:                 # empty gist: seed it with the local lists
+            doc = _load_file() or copy.deepcopy(DEFAULT)
+            _gist_write(*gist, doc)
+        _gist_cache.update(doc=doc, at=time.time(), error=None)
+        return copy.deepcopy(doc)
+    except Exception as e:  # noqa: BLE001
+        _gist_cache["error"] = (f"Shared watch-list storage unreachable ({type(e).__name__}): "
+                                "showing the last known lists, changes are not saved.")
+        if _gist_cache["doc"] is not None:
+            return copy.deepcopy(_gist_cache["doc"])
+        return _load_file() or copy.deepcopy(DEFAULT)
 
 
 def save(doc: dict) -> None:
+    """Gist first when configured (raises OSError if unreachable, so a failed read
+    never overwrites the stored lists), then the local file."""
+    gist = _gist_config()
+    if gist:
+        if _gist_cache["error"]:
+            raise OSError("shared storage unreachable, nothing saved")
+        import time
+        _gist_write(*gist, doc)       # requests errors are OSError subclasses
+        _gist_cache.update(doc=copy.deepcopy(doc), at=time.time(), error=None)
+    try:
+        _save_file(doc)
+    except OSError:
+        if not gist:
+            raise
+
+
+def _save_file(doc: dict) -> None:
     """Atomic write: a crash mid-save never leaves a half-written file."""
     STORE.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=STORE.parent, prefix=".watchlists-", suffix=".tmp")
@@ -288,3 +387,52 @@ def move_item(doc: dict, lst: str, tv: str, cat: str) -> None:
         raise ValueError(f"{tv} not found.")
     remove_item(doc, lst, tv)
     target["items"].append(item)
+
+
+# --------------------------------------------------------------------------
+# One-off setup:  python -m core.watchlist create-gist
+# Creates the secret gist from the local user_data/watchlists.json and prints its id.
+# The token is read from GITHUB_TOKEN or from .streamlit/secrets.toml ([watchlist]).
+# --------------------------------------------------------------------------
+def _cli_token() -> str | None:
+    if os.environ.get("GITHUB_TOKEN"):
+        return os.environ["GITHUB_TOKEN"]
+    import tomllib
+    secrets = STORE.parent.parent / ".streamlit" / "secrets.toml"
+    try:
+        with secrets.open("rb") as f:
+            return (tomllib.load(f).get("watchlist") or {}).get("github_token")
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+
+
+def _create_gist() -> int:
+    import requests
+    token = _cli_token()
+    if not token:
+        print("No token: set GITHUB_TOKEN or add github_token under [watchlist] in "
+              ".streamlit/secrets.toml.")
+        return 1
+    doc = _load_file()
+    if doc is None:
+        print(f"No valid local watch-list in {STORE}: the gist starts with the example list.")
+        doc = copy.deepcopy(DEFAULT)
+    r = requests.post(GIST_API, headers=_gist_headers(token), timeout=15, json={
+        "description": "Global Macro Monitor watch-lists", "public": False,
+        "files": {GIST_FILE: {"content": json.dumps(doc, indent=2, ensure_ascii=False)}}})
+    if r.status_code in (401, 403, 404):
+        print(f"GitHub refused the token ({r.status_code}): it needs the Gists "
+              "read & write permission.")
+        return 1
+    r.raise_for_status()
+    print(f"Secret gist created with lists: {', '.join(doc['lists'])}")
+    print(f'Add to the [watchlist] secrets:  gist_id = "{r.json()["id"]}"')
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    if sys.argv[1:] == ["create-gist"]:
+        raise SystemExit(_create_gist())
+    print("usage: python -m core.watchlist create-gist")
+    raise SystemExit(2)

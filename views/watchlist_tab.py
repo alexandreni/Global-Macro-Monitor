@@ -741,6 +741,8 @@ def chart(item: dict | None, quotes: pd.DataFrame):
 # --------------------------------------------------------------------------
 def render():
     doc = wl.load()
+    if warning := wl.storage_status():
+        st.warning(warning, icon=":material/cloud_off:")
     if ss.get("wl_active") not in doc["lists"]:
         ss.wl_active = doc["active"]
     lst = ss.wl_active
