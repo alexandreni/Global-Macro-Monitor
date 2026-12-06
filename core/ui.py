@@ -1,6 +1,7 @@
 """Shared UI helpers: styling, charts, window selector."""
 from __future__ import annotations
 
+import json
 from datetime import datetime
 
 import numpy as np
@@ -464,3 +465,21 @@ def safe(section: str):
                 st.warning(f"{section}: data unavailable ({type(e).__name__}: {e})")
         return wrapper
     return deco
+
+
+def tradingview_widget(config: dict, height: int, alt: str = "TradingView chart"):
+    """Embed the TradingView Advanced Chart widget (free, no key) with a fixed height."""
+    cfg = json.dumps(config).replace("</", "<\\/")
+    # The embed script resizes its container to 100% of <body>: give html/body a real
+    # height, otherwise the chart collapses to the iframe's default ~150px.
+    # st.iframe with a fixed int height (components.v1.html is deprecated in
+    # Streamlit >= 1.5x and its shim auto-sizes the frame to the collapsed content).
+    st.iframe(f"""
+<style>html, body {{ height: 100%; margin: 0; padding: 0; background: #12151a; }}</style>
+<div class="tradingview-widget-container" style="height:{height}px;width:100%">
+  <div class="tradingview-widget-container__widget" style="height:{height}px;width:100%"></div>
+  <script type="text/javascript" async
+    src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js">
+  {cfg}
+  </script>
+</div>""", height=height + 20, alt=alt)

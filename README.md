@@ -21,6 +21,8 @@ core/data.py            # all network calls, cached (st.cache_data)
 core/analytics.py       # pure maths: performance, FX crosses, synthetic bond TR
 core/ui.py              # theme (CSS + Plotly template), charts, top bar
 views/equity.py         # indices monitor + top news, TradingView chart, single-stock analysis, heatmaps
+views/watchlist_tab.py  # Equity › Watch-list: TradingView chart + watch-lists with categories
+core/watchlist.py       # watch-list storage (user_data/watchlists.json) + TradingView → Yahoo mapping
 views/fixed_income.py   # govt yields (1Y-10Y) + yield curves by date, CDS indices, RFRs, FX matrix, UST & OAT TR
 views/commodity.py      # gold, silver, WTI vs Brent, copper, wheat
 views/macro.py          # CPI / core CPI, GDP, PMIs, unemployment (EZ, CN, JP, US, FR), news
@@ -32,6 +34,7 @@ views/macro.py          # CPI / core CPI, GDP, PMIs, unemployment (EZ, CN, JP, U
 |---|---|---|
 | Indices, stocks, FX, futures | Yahoo Finance (`yfinance`) | MSCI Brazil uses the EWZ ETF as a proxy |
 | Interactive index chart | TradingView Advanced Chart embed widget (free, no key) | symbol map in `config.TV_SYMBOLS` |
+| Watch-list (Equity › Watch-list) | TradingView embed for the chart, Yahoo spark quotes for last / change (daily closes for futures) | lists saved locally in `user_data/watchlists.json` (not versioned); symbol search by name or ticker via Yahoo search, mapped to TradingView `EXCHANGE:TICKER` (`core/watchlist.py::yahoo_to_tv`) |
 | Market summary (US, Europe, France, China, Japan) | Yahoo index closes + Yahoo news | rule-based comment (streak, 52w high, 50-day MA, VIX); list in `config.MARKET_SUMMARY` |
 | "Markets open" ticker tape | trading hours in `config.MARKET_SESSIONS` + Yahoo index quotes | regular sessions Mon–Fri incl. lunch breaks; public holidays not handled |
 | World equity map | Yahoo Finance, one benchmark index per country (34 countries) | list in `config.WORLD_MAP_INDICES` |

@@ -446,6 +446,28 @@ def yf_spark(tickers: tuple[str, ...], rng: str = "1d", interval: str = "5m") ->
     return pd.DataFrame(rows).drop_duplicates("ticker").set_index("ticker")
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def symbol_search(query: str, limit: int = 10) -> list[dict]:
+    """Equity › Watch-list search: stocks, ETFs, ETCs, crypto by name or ticker (Yahoo
+    search), each mapped to its TradingView symbol. Hits that TradingView cannot chart
+    (unknown exchange, indices without a mapping) are dropped."""
+    from core.watchlist import yahoo_to_tv
+    hits = yf.Search(query, max_results=limit * 2, news_count=0, lists_count=0,
+                     include_cb=False, recommended=0, enable_fuzzy_query=True).quotes
+    out = []
+    for h in hits:
+        tv = yahoo_to_tv(h.get("symbol") or "", h.get("exchange") or "",
+                         h.get("quoteType") or "")
+        if not tv:
+            continue
+        out.append({"tv": tv, "yahoo": h["symbol"],
+                    "name": " ".join((h.get("shortname") or h.get("longname") or "").split()),
+                    "exch": "Crypto" if h.get("quoteType") == "CRYPTOCURRENCY"
+                    else h.get("exchDisp") or tv.partition(":")[0],
+                    "type": h.get("typeDisp") or h.get("quoteType") or ""})
+    return out[:limit]
+
+
 # --------------------------------------------------------------------------
 # Company financial statements (Equity › Screener)
 # --------------------------------------------------------------------------

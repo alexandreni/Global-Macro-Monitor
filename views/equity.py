@@ -1,5 +1,4 @@
 import html
-import json
 import re
 
 import numpy as np
@@ -15,8 +14,8 @@ from core.analytics import hist_vol, market_status, perf_extended, perf_table, t
 from core.config import (EQUITY_INDICES, MARKET_SESSIONS, MARKET_SUMMARY, PROXY_NOTE,
                          TV_INTERVALS, TV_STUDIES, TV_STYLES, TV_SYMBOLS, VIX_TICKER,
                          WORLD_MAP_INDICES)
-from core.ui import TEMPLATE, fmt_num, line_chart, safe, sparkline
-from views import fundamentals_view, sectors_tab
+from core.ui import TEMPLATE, fmt_num, line_chart, safe, sparkline, tradingview_widget
+from views import fundamentals_view, sectors_tab, watchlist_tab
 
 
 # --------------------------------------------------------------------------
@@ -310,20 +309,7 @@ def tradingview_chart(height: int):
         "compareSymbols": [{"symbol": tv[n], "position": "SameScale"} for n in compare],
         "support_host": "https://www.tradingview.com",
     }
-    cfg = json.dumps(config).replace("</", "<\\/")
-    # The embed script resizes its container to 100% of <body>: give html/body a real
-    # height, otherwise the chart collapses to the iframe's default ~150px.
-    # st.iframe with a fixed int height (components.v1.html is deprecated in
-    # Streamlit >= 1.5x and its shim auto-sizes the frame to the collapsed content).
-    st.iframe(f"""
-<style>html, body {{ height: 100%; margin: 0; padding: 0; background: #12151a; }}</style>
-<div class="tradingview-widget-container" style="height:{height}px;width:100%">
-  <div class="tradingview-widget-container__widget" style="height:{height}px;width:100%"></div>
-  <script type="text/javascript" async
-    src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js">
-  {cfg}
-  </script>
-</div>""", height=height + 20, alt="TradingView chart")
+    tradingview_widget(config, height)
     st.caption("Interactive chart by TradingView (free embed widget): drawing tools on the left, "
                "date ranges at the bottom, symbol search in the toolbar. Compared indices are "
                "plotted in % on the same scale. Some exchange feeds may be delayed.")
@@ -806,6 +792,7 @@ SUB_TABS = {
     "Sectors": lambda: safe("Sectors")(sectors_tab.render)(),
     "Charts & Map": render_charts_map,
     "Screener": render_screener,
+    "Watch-list": lambda: safe("Watch-list")(watchlist_tab.render)(),
 }
 
 market_tape()
