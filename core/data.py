@@ -110,7 +110,8 @@ COMPANY_FIELDS = ["longName", "shortName", "symbol", "country", "sector", "indus
                   "fiftyTwoWeekLow", "fiftyTwoWeekHigh", "financialCurrency",
                   "sharesOutstanding", "enterpriseValue", "dividendRate", "payoutRatio",
                   "targetMeanPrice", "recommendationKey", "numberOfAnalystOpinions",
-                  "earningsGrowth", "revenueGrowth"]
+                  "earningsGrowth", "revenueGrowth", "targetMedianPrice", "targetHighPrice",
+                  "targetLowPrice", "recommendationMean"]
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -241,7 +242,7 @@ def stoxx600_constituents(workers: int = 12) -> pd.DataFrame:
 
 
 YAHOO_QUOTE_URL = "https://query1.finance.yahoo.com/v7/finance/quote"
-QUOTE_FIELDS = ("forwardPE", "trailingPE", "marketCap", "currency")
+QUOTE_FIELDS = ("forwardPE", "trailingPE", "marketCap", "currency", "priceToBook")
 
 
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
@@ -472,15 +473,32 @@ def symbol_search(query: str, limit: int = 10) -> list[dict]:
 # Company financial statements (Equity › Screener)
 # --------------------------------------------------------------------------
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
+def yf_recommendations(ticker: str) -> pd.DataFrame:
+    """Analyst rating breakdown (strongBuy … strongSell) for the current and past 3 months."""
+    try:
+        df = yf.Ticker(ticker).recommendations_summary
+        return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+    except Exception:
+        return pd.DataFrame()
+
+
+_STATEMENTS = (("income", "income_stmt"), ("balance", "balance_sheet"), ("cashflow", "cashflow"))
+_STATEMENTS_Q = (("income_q", "quarterly_income_stmt"), ("balance_q", "quarterly_balance_sheet"),
+                 ("cashflow_q", "quarterly_cashflow"))
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
 def yf_financials(ticker: str) -> dict[str, pd.DataFrame]:
     """Annual + quarterly income statement, balance sheet and cash-flow statement
     (Yahoo fundamentals timeseries). Rows = line items, columns = period ends (ascending)."""
+    return _financials_raw(ticker, quarterly=True)
+
+
+def _financials_raw(ticker: str, quarterly: bool = True) -> dict[str, pd.DataFrame]:
+    """Uncached statement download (thread-safe: used by peer_financials' workers)."""
     t = yf.Ticker(ticker)
     out = {}
-    for key, attr in (("income", "income_stmt"), ("balance", "balance_sheet"),
-                      ("cashflow", "cashflow"), ("income_q", "quarterly_income_stmt"),
-                      ("balance_q", "quarterly_balance_sheet"),
-                      ("cashflow_q", "quarterly_cashflow")):
+    for key, attr in _STATEMENTS + (_STATEMENTS_Q if quarterly else ()):
         try:
             df = getattr(t, attr)
             df = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
@@ -492,6 +510,67 @@ def yf_financials(ticker: str) -> dict[str, pd.DataFrame]:
             df = df.loc[:, df.notna().sum() > 2].sort_index(axis=1)
         out[key] = df
     return out
+
+
+def _screener_value(field: str, label: str) -> str | None:
+    """Yahoo screener spelling of a sector / industry name ('Banks - Diversified' is
+    'Banks—Diversified' in the screener), None if unknown."""
+    from yfinance.const import EQUITY_SCREENER_EQ_MAP
+    vv = EQUITY_SCREENER_EQ_MAP.get(field, {})
+    vals = set().union(*vv.values()) if isinstance(vv, dict) else set(vv)
+    norm = lambda s: re.sub(r"\s*[—–-]\s*", "-", s).strip().lower()  # noqa: E731
+    return next((v for v in vals if norm(v) == norm(label)), None)
+
+
+def _screen_symbols(field: str, value: str, pages: int = 4) -> list[str]:
+    from yfinance import EquityQuery as Q
+    q = Q("and", [Q("eq", [field, value]), Q("gt", ["intradaymarketcap", 3e8])])
+    syms: list[str] = []
+    for page in range(pages):
+        r = yf.screen(q, sortField="intradaymarketcap", sortAsc=False, size=250,
+                      offset=250 * page)
+        syms += [x.get("symbol") for x in r.get("quotes", []) if x.get("symbol")]
+        if 250 * (page + 1) >= (r.get("total") or 0):
+            break
+    return syms
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def industry_peers(industry: str, sector: str, exclude: str, n: int = 10) -> dict:
+    """Largest listed companies of the same Yahoo industry worldwide.
+    The Yahoo screener lists every listing (ADRs, CEDEARs, secondary lines) with market
+    caps in local currency, so its symbols are matched against the global USD market-cap
+    ranking (primary listings) and the n largest are kept. Falls back to the sector when
+    the industry has fewer than 4 ranked members.
+    Returns {'level': 'industry' | 'sector', 'name': str, 'peers': [(ticker, name), …]}."""
+    uni = global_mcap_universe()
+    ranked = uni[["ticker", "name"]]
+    for level, label in (("industry", industry), ("sector", sector)):
+        val = _screener_value(level, label) if label else None
+        if not val:
+            continue
+        try:
+            syms = set(_screen_symbols(level, val))
+        except Exception:
+            continue
+        hit = ranked[ranked["ticker"].isin(syms) & (ranked["ticker"] != exclude)]
+        if len(hit) >= 4:
+            return {"level": level, "name": label,
+                    "peers": list(hit.head(n).itertuples(index=False, name=None))}
+    return {"level": "none", "name": industry or sector or "", "peers": []}
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def peer_financials(tickers: tuple[str, ...], workers: int = 8) -> dict[str, dict]:
+    """Annual statements of several companies (threaded). Failed downloads are left out."""
+    def one(tk):
+        try:
+            return tk, _financials_raw(tk, quarterly=False)
+        except Exception:
+            return tk, None
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        res = list(ex.map(one, tickers))
+    return {tk: f for tk, f in res if f and not f["income"].empty}
 
 
 @st.cache_data(ttl=3600, show_spinner=False)

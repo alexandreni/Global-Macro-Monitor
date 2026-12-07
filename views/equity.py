@@ -476,7 +476,7 @@ def equity_analysis():
     st.caption("Source: Yahoo Finance. Prices and EPS in the listing currency; performance on "
                "closing prices (not dividend-adjusted). Historical volatility = annualised "
                "standard deviation of daily log returns over the last 21 sessions.")
-    fundamentals_view.render(ticker, info, last)
+    fundamentals_view.render(ticker, info, last, close)
 
 
 # --------------------------------------------------------------------------
